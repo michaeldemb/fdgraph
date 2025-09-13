@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Groups & Sources — Force Graph (single file)</title>
+  <style>
+    :root{
+      --bg: #f8fafc; --panel:#fff; --ink:#0f172a; --muted:#64748b; --edge:#cbd5e1; --highlight:#1e293b;
+      --btn:#eef2ff; --btn-border:#c7d2fe; --btn-on:#e0e7ff;
+    }
+    html,body{height:100%}
+    body{margin:0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial; background:var(--bg); color:var(--ink); display:flex; flex-direction:column}
+    header{background:var(--panel); border-bottom:1px solid var(--edge); padding:10px 14px; position:sticky; top:0; z-index:5; display:grid; gap:8px}
+    .row{display:flex; align-items:center; gap:10px; flex-wrap:wrap}
+    .title{font-weight:700}
+    .controls{display:flex; gap:8px; align-items:center; flex-wrap:wrap}
+    .chip{display:inline-flex; align-items:center; gap:6px; border:1px solid var(--btn-border); background:var(--btn); padding:6px 10px; border-radius:999px; cursor:pointer; user-select:none; font-size:12px}
+    .chip[data-on="true"]{background:var(--btn-on); box-shadow: inset 0 0 0 1px #818cf8}
+    .swatch{width:12px; height:12px; border-radius:2px; border:1px solid #0001; display:inline-block}
+    .search{flex:1; min-width:260px}
+    input[type="text"]{width:100%; border:1px solid var(--edge); border-radius:10px; padding:8px 10px}
+    #graph{flex:1; position:relative}
+    svg{width:100%; height:100%; display:block}
+    .node-label{font-size:12px; fill:var(--highlight); font-weight:600; text-anchor:middle; pointer-events:none}
+    .node-count{font-size:11px; fill:var(--muted); font-weight:600; text-anchor:middle; pointer-events:none}
+    .node-ring{stroke:#94a3b8; stroke-width:1.2px; fill:none}
+    .node-source{stroke:#334155; stroke-width:0.8px}
+    .link{stroke:var(--edge); stroke-opacity:0.9}
+    .node.fade, .link.fade{opacity:0.08}
+    .toggle{cursor:pointer}
+    .toggle rect{fill:#fff; stroke:#94a3b8; rx:3; ry:3}
+    .toggle text{font-size:10px; fill:#334155; font-weight:700}
+    .footer{position:absolute; bottom:8px; right:10px; font-size:11px; color:var(--muted); background:#ffffffcc; padding:4px 8px; border-radius:8px; border:1px solid var(--edge)}
+    .zoom-ui{position:absolute; right:10px; top:50%; transform:translateY(-50%); display:flex; flex-direction:column; gap:6px; z-index:4}
+    .zoom-ui button{width:36px; height:36px; border-radius:10px; border:1px solid var(--btn-border); background:var(--btn); color:var(--highlight); font-weight:700; cursor:pointer}
+    .zoom-ui button:hover{background:var(--btn-on)}
+  </style>
+</head>
+<body>
+  <header>
+    <div class="row"><div class="title">Force Graph — Groups & Sources</div></div>
+    <div class="row controls"><div id="severityControls"></div><button id="collapseAll" class="chip" title="Collapse all groups">Collapse all</button></div>
+    <div class="row"><div class="search"><input id="search" type="text" placeholder="Filter by name… (Enter/Esc)" /></div></div>
+  </header>
+  <div id="graph">
+    <svg></svg>
+    <div class="zoom-ui"><button id="zoomIn" title="Zoom in">+</button><button id="zoomOut" title="Zoom out">−</button><button id="zoomReset" title="Reset view">⤢</button></div>
+    <div class="footer">Drag/Zoom • Toggle nodes</div>
+  </div>
+
+  <script id="inlineData" type="application/json">[]</script>
+  <script src="https://cdn.jsdelivr.net/npm/d3@7"></script>
+  <script>
+  // --- Configuration ---
+  const SEVERITIES = ["Critical","Major","Minor","Warning","Notice","Info"]; // ordered
+  const SEV_COLORS = { Critical: "#ef4444", Major: "#f97316", Minor: "#f59e0b", Warning: "#eab308", Notice: "#22c55e", Info: "#3b82f6", None: "#cbd5e1" };
+  const SEV_WEIGHTS = { Critical: 6, Major: 4, Minor: 3, Warning: 2, Notice: 1, Info: 1 };
+
+  const SOURCE_R = 14; const GROUP_R_MIN = 22; const GROUP_R_MAX = 60;
+
+  let selectedSeverities = new Set(SEVERITIES);
+  let expanded = new Set();
+  let dataIndex = new Map();
+  let parentsIndex = new Map();
+  let topLevel = [];
+  let firstRenderDone = false;
+  // Add: when set, only these source ids are rendered (groups still rendered)
+  let focusedSources = null;
+
+  const svg = d3.select("svg");
+  const gZoom = svg.append("g");
+  const linkG = gZoom.append("g").attr("class","links");
+  const nodeG = gZoom.append("g").attr("class","nodes");
+
+  const zoom = d3.zoom().scaleExtent([0.2, 4]).on("zoom", (e)=>{ gZoom.attr("transform", e.transform); });
+  svg.call(zoom);
+
+  const sim = d3.forceSimulation()
+    // stronger repulsion so nodes separate more
+    .force("charge", d3.forceManyBody().strength(d => d.type==='GROUP' ? -240 : -120))
+    // longer link distances so related nodes are further apart
+    .force("link", d3.forceLink().id(d=>d.id).distance(d => (d.source.type==='GROUP' && d.target.type==='GROUP') ? 140 : 100).strength(0.5))
+    .force("center", d3.forceCenter())
+    .force("x", d3.forceX(0).strength(0.10))
+    .force("y", d3.forceY(0).strength(0.10))
+    // increase collision padding so nodes don't touch
+    .force("collision", d3.forceCollide().radius(d => (d.r || 20) + 32));
+
+  // UI — severity chips
+  const controls = d3.select('#severityControls');
+  function renderSeverityChips(){
+    const chips = controls.selectAll('.chip.sev').data(SEVERITIES, d=>d);
+    const chipEnter = chips.enter().append('div').attr('class','chip sev')
+      .attr('data-on','true')
+      .on('click', (e, sev)=>{ if(selectedSeverities.has(sev)) selectedSeverities.delete(sev); else selectedSeverities.add(sev); d3.select(e.currentTarget).attr('data-on', selectedSeverities.has(sev)); updateNodeVisuals(); });
+    chipEnter.append('span').attr('class','swatch').style('background', d=>SEV_COLORS[d]);
+    chipEnter.append('span').text(d=>d);
+    chips.exit().remove();
+  }
+
+  // Search
+  const searchInput = document.getElementById('search');
+  searchInput.addEventListener('keydown', (e)=>{ if(e.key==='Escape'){ searchInput.value=''; clearSearch(); } if(e.key==='Enter'){ applySearch(searchInput.value.trim()); } });
+  function clearSearch(){ nodeSel.classed('fade', false); linkSel.classed('fade', false); focusedSources = null; }
+  function applySearch(q){
+    if(!q){ clearSearch(); render(); return; }
+    const match = new Set();
+    for(const [id, node] of byId){ if((node.label||'').toLowerCase().includes(q.toLowerCase())) match.add(id); }
+    if(match.size===0){ clearSearch(); render(); return; }
+
+    // Decide which matched ids are sources vs groups
+    const matchedSources = new Set();
+    const matchedGroups = new Set();
+    for(const id of match){
+      const n = byId.get(id);
+      if(!n) continue;
+      if(n.type === 'SOURCE') matchedSources.add(id);
+      else if(n.type === 'GROUP') matchedGroups.add(id);
+    }
+
+    // If any sources matched, focus to them (hide other sources). Otherwise clear focus.
+    focusedSources = matchedSources.size ? matchedSources : null;
+
+    // compute keep set by expanding matched groups and ancestors/descendants of matched groups/sources
+    const keep = new Set();
+    for(const id of match){ dfsAncestors(id, keep); dfsDescendants(id, keep); }
+    const newExpanded = new Set();
+    for(const id of keep){ const n = byId.get(id); if(n && n.type==='GROUP'){ newExpanded.add(id); } }
+    expanded = newExpanded;
+
+    render();
+    nodeSel.classed('fade', d=>!keep.has(d.id));
+    linkSel.classed('fade', d=> !(keep.has(d.source.id) && keep.has(d.target.id)) );
+  }
+
+  // Add missing DFS helpers used by applySearch
+  function dfsAncestors(id, acc){
+    if(acc.has(id)) return;
+    acc.add(id);
+    const parents = parentsIndex.get(id) || new Set();
+    for(const p of parents) dfsAncestors(p, acc);
+  }
+  function dfsDescendants(id, acc){
+    if(acc.has(id)) return;
+    acc.add(id);
+    const node = byId.get(id);
+    if(!node || !Array.isArray(node.children)) return;
+    for(const c of node.children) dfsDescendants(c, acc);
+  }
+
+  // Graph data containers
+  let nodes = []; let links = []; let byId = new Map();
+  let nodeSel = nodeG.selectAll('.node');
+  let linkSel = linkG.selectAll('.link');
+
+  function groupRadius(total){ const t = Math.max(0, Math.min(1, (total - 10) / 410)); return GROUP_R_MIN + t*(GROUP_R_MAX - GROUP_R_MIN); }
+  function filteredCount(statusCounts){ let sum=0; for(const sev of selectedSeverities){ sum += statusCounts[sev] || 0; } return sum; }
+  function severityScore(node){ if(node.type!=='GROUP') return 0; const status=node.attributes?.status||{}; let s=0; for(const sev of SEVERITIES){ if(!selectedSeverities.has(sev)) continue; s += (SEV_WEIGHTS[sev]||1)*(status[sev]||0);} return s; }
+
+  function computeVisible(){
+    const visNodes = new Map(); const visLinks = [];
+    for(const id of topLevel){ const n=byId.get(id); if(n) visNodes.set(id,n); }
+    const q=[...expanded];
+    while(q.length){
+      const gid=q.shift(); const g=byId.get(gid); if(!g||!g.children) continue;
+      visNodes.set(gid,g);
+      for(const cid of g.children){
+        const c = byId.get(cid);
+        if(!c) continue;
+        if(c.type === 'SOURCE'){
+          // Only include source nodes when not focused OR explicitly included in focusedSources
+          if(!focusedSources || focusedSources.has(cid)){
+            visNodes.set(cid, c);
+            visLinks.push({source: gid, target: cid});
+          }
+        } else {
+          // group child
+          visNodes.set(cid, c);
+          visLinks.push({source: gid, target: cid});
+          if(expanded.has(cid)) q.push(cid);
+        }
+      }
+    }
+    for(const [id,n] of visNodes){ if(n.children){ for(const cid of n.children){ if(visNodes.has(cid)) visLinks.push({source:id,target:cid}); } } }
+    return {nodes:[...visNodes.values()], links:visLinks};
+  }
+
+  function render(){
+    const {nodes:visNodes, links:visLinks} = computeVisible();
+
+    // compute and apply dynamic center so the simulation uses the full available screen
+    const width = svg.node().clientWidth || 800;
+    const height = svg.node().clientHeight || 600;
+    sim.force('center', d3.forceCenter(width/2, height/2));
+
+    linkSel = linkG.selectAll('.link').data(visLinks, d=>d.source+"->"+d.target);
+    linkSel.exit().remove();
+    linkSel = linkSel.enter().append('line').attr('class','link').merge(linkSel);
+
+    nodeSel = nodeG.selectAll('.node').data(visNodes, d=>d.id);
+    nodeSel.exit().remove();
+    const nodeEnter = nodeSel.enter().append('g').attr('class','node').call(drag(sim)).on('click', (e,d)=>onNodeClick(e,d));
+
+    nodeEnter.each(function(d){
+      const g=d3.select(this);
+      g.append('text').attr('class','node-label').attr('y', d=>-(d.r+8)).text(d.label);
+      if(d.type==='GROUP'){
+        g.append('circle').attr('class','sev-halo').attr('r', d.r+6).attr('fill','transparent');
+        g.append('g').attr('class','pie');
+        g.append('circle').attr('class','node-ring').attr('r', d.r);
+        g.append('text').attr('class','node-count').attr('dy','0.35em');
+        const t=g.append('g').attr('class','toggle').on('click', (e)=>{ e.stopPropagation(); toggleExpand(d.id); });
+        t.append('rect').attr('x',6).attr('y',6).attr('width',16).attr('height',14);
+        t.append('text').attr('x',14).attr('y',17).attr('text-anchor','middle').text('+');
+      } else {
+        g.append('circle').attr('class','node-source');
+      }
+    });
+
+    nodeSel = nodeEnter.merge(nodeSel);
+
+    // --- Ensure newly-entering nodes have reasonable initial positions so they don't stack at 0,0 ---
+    // If a node lacks x/y, prefer a positioned parent; otherwise use center. Add a small jitter.
+    nodeSel.each(function(d){
+      if (d.x == null || d.y == null) {
+        // try to find a parent with coordinates
+        let px = null, py = null;
+        const parents = parentsIndex.get(d.id);
+        if (parents && parents.size) {
+          for (const p of parents) {
+            const pn = byId.get(p);
+            if (pn && pn.x != null && pn.y != null) { px = pn.x; py = pn.y; break; }
+          }
+        }
+        if (px == null) { px = width / 2; py = height / 2; }
+        // place the new node around the parent with small offset to avoid exact overlap
+        const jitter = 12 + (Math.random() - 0.5) * 8;
+        d.x = px + (Math.random() - 0.5) * jitter;
+        d.y = py + (Math.random() - 0.5) * jitter;
+        d.vx = d.vy = 0;
+      }
+      d3.select(this).attr('transform', `translate(${d.x},${d.y})`);
+    });
+    // --- end init-placement ---
+
+    updateNodeVisuals();
+
+    // clamp node positions on each tick so circles stay visible on screen
+    sim.nodes(visNodes).on('tick', ()=>{
+      const width = svg.node().clientWidth || 800;
+      const height = svg.node().clientHeight || 600;
+      linkSel.attr('x1', d=>d.source.x).attr('y1', d=>d.source.y).attr('x2', d=>d.target.x).attr('y2', d=>d.target.y);
+      nodeSel.each(function(d){
+        const margin = (d.r || 20) + 20; // keep an extra margin
+        // clamp to viewport so nodes don't run off-screen
+        d.x = Math.max(margin, Math.min(width - margin, d.x));
+        d.y = Math.max(margin, Math.min(height - margin, d.y));
+      });
+      nodeSel.attr('transform', d=>`translate(${d.x},${d.y})`);
+    });
+    sim.force('link').links(visLinks);
+    sim.alpha(0.9).restart();
+
+    if(!firstRenderDone){ layoutTopLevelCentered(); }
+  }
+
+  function updateNodeVisuals(){
+    let maxScore=0; for(const [id,n] of byId){ if(n.type==='GROUP'){ const sc=severityScore(n); if(sc>maxScore) maxScore=sc; }}
+    nodeSel.each(function(d){
+      const g=d3.select(this);
+      if(d.type==='GROUP'){
+        const status=d.attributes.status||{}; const total=d.attributes.sources||0; const filtered=filteredCount(status);
+        const score=severityScore(d); const alpha=maxScore>0? Math.min(0.35, (score/maxScore)*0.35):0;
+        g.select('circle.sev-halo').attr('r', d.r+8).attr('fill', `rgba(239,68,68,${alpha})`);
+        const entries=SEVERITIES.map(s=>({sev:s, value:(selectedSeverities.has(s)? (status[s]||0):0)}));
+        const pie=d3.pie().sort(null).value(d=>d.value); const arc=d3.arc().innerRadius(0).outerRadius(d.r);
+        const pieG=g.select('g.pie'); const paths=pieG.selectAll('path').data(pie(entries), d=>d.data.sev);
+        paths.exit().remove();
+        paths.enter().append('path').merge(paths).attr('d', arc).attr('fill', p=> p.data.value>0 ? SEV_COLORS[p.data.sev] : '#fff').attr('stroke','#fff').attr('stroke-width',1);
+        g.select('circle.node-ring').attr('r', d.r);
+        g.select('text.node-count').text(`${filtered}/${total}`);
+        g.select('.toggle text').text(expanded.has(d.id) ? '−' : '+');
+        g.select('.toggle').attr('transform', `translate(${d.r-24},${d.r-24})`);
+      } else {
+        const sev=d.attributes?.status||''; const color=SEV_COLORS[sev]||SEV_COLORS.None; const r=SOURCE_R;
+        g.select('circle.node-source').attr('r', r).attr('fill', color);
+      }
+    });
+  }
+
+  function toggleExpand(id){
+    if(expanded.has(id)){ expanded.delete(id); render(); }
+    else { expanded.add(id); burstLayout(id); render(); }
+  }
+
+  function onNodeClick(e,d){
+    e.stopPropagation();
+    if(d.type==='GROUP'){
+      // clicking a group clears any source-focused mode
+      focusedSources = null;
+      highlightNeighborhood(new Set([d.id]));
+    } else {
+      // CLICK ON SOURCE: focus to this source only (hide other sources) and expand ancestors
+      focusedSources = new Set([d.id]);
+      expandAncestors(d.id);
+      render();
+      const keep=new Set(); const stack=[d.id];
+      while(stack.length){
+        const cur=stack.pop(); keep.add(cur);
+        const ps=parentsIndex.get(cur)||new Set();
+        for(const p of ps){ if(!keep.has(p)) stack.push(p); }
+      }
+      highlightNeighborhood(keep);
+    }
+  }
+
+  function highlightNeighborhood(keep){ nodeSel.classed('fade', d=>!keep.has(d.id) && !(d.children && [...d.children].some(c=>keep.has(c)))); linkSel.classed('fade', d=> !(keep.has(d.source.id) || keep.has(d.target.id)) ); }
+  function expandAncestors(id){ const stack=[id]; while(stack.length){ const cur=stack.pop(); const ps=parentsIndex.get(cur)||new Set(); for(const p of ps){ if(!expanded.has(p)) expanded.add(p); stack.push(p);} } }
+
+  svg.on('click', ()=>{
+    nodeSel.classed('fade', false);
+    linkSel.classed('fade', false);
+    // clear any source-focused mode when clicking background
+    focusedSources = null;
+    render();
+  });
+
+  function drag(sim){ function dragstarted(e,d){ if(!e.active) sim.alphaTarget(0.3).restart(); d.fx=d.x; d.fy=d.y; } function dragged(e,d){ d.fx=e.x; d.fy=e.y; } function dragended(e,d){ if(!e.active) sim.alphaTarget(0); d.fx=null; d.fy=null; } return d3.drag().on('start',dragstarted).on('drag',dragged).on('end',dragended); }
+
+  // Buttons
+  document.getElementById('zoomIn').addEventListener('click', ()=> svg.transition().duration(200).call(zoom.scaleBy, 1.2));
+  document.getElementById('zoomOut').addEventListener('click', ()=> svg.transition().duration(200).call(zoom.scaleBy, 1/1.2));
+  document.getElementById('zoomReset').addEventListener('click', ()=> svg.transition().duration(200).call(zoom.transform, d3.zoomIdentity));
+  document.getElementById('collapseAll').addEventListener('click', ()=>{
+    expanded=new Set(); focusedSources = null; render(); nodeSel.classed('fade', false); linkSel.classed('fade', false);
+  });
+
+  // Data loading: try to fetch external file first, fallback to inline json
+  init();
+  async function init(){
+    renderSeverityChips();
+
+    let raw=null; try{ const resp=await fetch('channels_unique_groups.json',{cache:'no-store'}); if(resp.ok){ raw=await resp.json(); } }catch{}
+    if(!raw){ try{ raw=JSON.parse(document.getElementById('inlineData').textContent||'[]'); }catch{ raw=[]; } }
+
+    const items=(raw&&raw.data)? raw.data : raw; if(!Array.isArray(items)){ console.error('Invalid dataset'); return; }
+    items.forEach(d=>{ d.id=d.uuid||d.label; });
+    dataIndex=new Map(items.map(d=>[d.id,d]));
+
+    for(const d of items){ if(d.type==='GROUP' && Array.isArray(d.children)){ const mapped=[]; for(const key of d.children){ const child=dataIndex.get(key) || items.find(x=>x.label===key || x.id===key); if(child){ mapped.push(child.id); } } d.children=mapped; } }
+
+    parentsIndex=new Map(items.map(d=>[d.id,new Set()]));
+    for(const d of items){ if(d.children){ for(const c of d.children){ parentsIndex.get(c)?.add(d.id); } } }
+
+    topLevel=items.filter(d=>d.type==='GROUP' && (parentsIndex.get(d.id)?.size===0)).map(d=>d.id);
+
+    for(const d of items){ if(d.type==='GROUP'){ d.r=groupRadius(d.attributes?.sources||0); } else { d.r=SOURCE_R; } byId.set(d.id,d); }
+
+    expanded=new Set();
+    render();
+  }
+
+  // Position top-level nodes in a centered ring on first render
+  function layoutTopLevelCentered(){ if(firstRenderDone) return;
+    const w = svg.node().clientWidth || 800;
+    const h = svg.node().clientHeight || 600;
+    const cx = w/2, cy = h/2;
+    const n = topLevel.length || 1;
+    const R = Math.min(w,h)*0.25 + 40;
+    topLevel.forEach((id,i)=>{
+      const node = byId.get(id);
+      if(!node) return;
+      const a = (i/n)*2*Math.PI;
+      // clamp computed positions inside viewport taking each node's radius into account
+      const margin = (node.r || 20) + 24;
+      let nx = cx + R*Math.cos(a);
+      let ny = cy + R*Math.sin(a);
+      nx = Math.max(margin, Math.min(w - margin, nx));
+      ny = Math.max(margin, Math.min(h - margin, ny));
+      node.x = nx;
+      node.y = ny;
+      node.fx = node.x;
+      node.fy = node.y;
+    });
+    sim.alpha(0.8).restart();
+    setTimeout(()=>{
+      topLevel.forEach((id)=>{ const node=byId.get(id); if(node){ node.fx=null; node.fy=null; } });
+      firstRenderDone=true;
+    }, 1200);
+  }
+
+  // Local burst layout around a parent when expanding to reduce global displacement
+  function burstLayout(parentId){
+    const p = byId.get(parentId);
+    if(!p || !p.children) return;
+    const children = p.children.map(id=>byId.get(id)).filter(Boolean);
+    if(children.length===0) return;
+
+    // Ensure parent has a position; if not, seed it to center
+    const width = svg.node().clientWidth || 800;
+    const height = svg.node().clientHeight || 600;
+    if (p.x == null || p.y == null) { p.x = width/2; p.y = height/2; p.vx = p.vy = 0; }
+
+    const angleStep = (2*Math.PI)/children.length;
+    const R = Math.max(80, (p.r || 30) + 40); // larger radius so children start well spaced
+    children.forEach((c,i)=>{
+      const a = i * angleStep;
+      const targetX = (p.x || 0) + R * Math.cos(a);
+      const targetY = (p.y || 0) + R * Math.sin(a);
+      // set initial position and lock temporarily so they appear in place immediately
+      c.x = targetX;
+      c.y = targetY;
+      c.vx = c.vy = 0;
+      c.fx = c.x;
+      c.fy = c.y;
+    });
+
+    // Restart simulation and release constraints after a short duration so they smoothly integrate
+    sim.alpha(0.9).restart();
+    setTimeout(()=>{
+      children.forEach(c=>{ c.fx = null; c.fy = null; });
+    }, 800);
+  }
+  </script>
+</body>
+</html>
